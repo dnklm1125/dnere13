@@ -13,6 +13,8 @@ import urllib.request
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 PORT = int(os.environ.get("PORT", "8000"))
+SERVER_VERSION = "EvenG2Agent/1.3"
+USER_AGENT = SERVER_VERSION
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 
@@ -24,6 +26,7 @@ DEFAULT_LATITUDE = 37.6550
 DEFAULT_LONGITUDE = 126.8943
 WEATHER_TIMEOUT = 4
 WEATHER_CACHE_SECONDS = 600
+HEJHOME_TIMEOUT = 6
 MAX_CONTEXT_MESSAGES = 12
 MAX_HISTORY_MESSAGES = 20
 
@@ -116,10 +119,97 @@ SNOW_CODES = {71, 73, 75, 77, 85, 86}
 
 AIR_KEYWORDS = ["미세먼지", "초미세먼지", "황사", "공기질", "대기질", "공기 나쁘"]
 
+# 헤이홈(Goqual) Open API v3
+try:
+    HEJHOME_TIMEOUT = max(3, min(10, float(os.environ.get("HEJHOME_TIMEOUT", HEJHOME_TIMEOUT))))
+except ValueError:
+    HEJHOME_TIMEOUT = 6
+HEJHOME_BASE_URL = (
+    os.environ.get("HEJHOME_BASE_URL", "https://openapi.goqual.com/v3").rstrip("/")
+)
+HEJHOME_API_KEY = (os.environ.get("HEJHOME_API_KEY") or "").strip()
+HEJHOME_DEVICE_CACHE_SECONDS = 600
+HEJHOME_STATE_CACHE_SECONDS = 60
+HEJHOME_MAX_REPEAT = 10
+
+# 기기 이름 별칭. 키는 헤이홈 기기 이름을 공백 제거·소문자로 만든 값과 비교한다.
+DEVICE_ALIASES = {
+    "tv": ("tv", "티비", "텔레비전", "테레비", "텔레비"),
+    "에어컨": ("에어컨", "에어콘", "에어컨디셔너", "냉방기"),
+    "선풍기": ("선풍기", "서큘레이터"),
+}
+
+CONTROL_VERBS = (
+    "켜",
+    "꺼",
+    "끄",
+    "올려",
+    "올리",
+    "내려",
+    "내리",
+    "높여",
+    "낮춰",
+    "줄여",
+    "틀어",
+    "멈춰",
+    "바꿔",
+    "설정",
+    "맞춰",
+    "회전",
+    "볼륨",
+    "채널",
+    "냉방",
+    "난방",
+    "풍량",
+    "세게",
+    "약하게",
+    "조용",
+    "전원",
+)
+
+DEVICE_STATE_KEYWORDS = (
+    "상태",
+    "켜져",
+    "꺼져",
+    "몇 도",
+    "몇도",
+    "설정",
+    "목록",
+    "뭐 있",
+    "뭐있",
+    "어때",
+)
+
+MODE_LABELS = {"cool": "냉방", "heat": "난방", "auto": "자동"}
+
+KEY_LABELS = {
+    "power": "전원",
+    "volume_up": "음량 올림",
+    "volume down": "음량 내림",
+    "channel_up": "채널 올림",
+    "channel_down": "채널 내림",
+    "navigate_up": "위",
+    "navigate_down": "아래",
+    "navigate_left": "왼쪽",
+    "navigate_right": "오른쪽",
+    "ok": "확인",
+    "back": "뒤로",
+    "menu": "메뉴",
+    "homepage": "홈",
+    "회전": "회전",
+    "모드": "모드",
+    "swing_mode": "스윙",
+    "timing": "타이머",
+    "anion_ac": "음이온",
+    "Lte 소리음": "소리음",
+}
+
 chat_history = []
 history_lock = threading.Lock()
 weather_cache = {"fetched_at": 0.0, "summary": None}
 air_cache = {"fetched_at": 0.0, "summary": None}
+hejhome_device_cache = {"fetched_at": 0.0, "devices": []}
+hejhome_state_cache = {"fetched_at": 0.0, "states": {}}
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +415,7 @@ def fetch_weather_summary(force=False):
     try:
         req = urllib.request.Request(
             WEATHER_URL,
-            headers={"User-Agent": "EvenG2Agent/1.2"},
+            headers={"User-Agent": USER_AGENT},
             method="GET",
         )
         with urllib.request.urlopen(req, timeout=WEATHER_TIMEOUT) as resp:
@@ -350,7 +440,7 @@ def fetch_air_quality_summary(force=False):
     try:
         req = urllib.request.Request(
             AIR_QUALITY_URL,
-            headers={"User-Agent": "EvenG2Agent/1.2"},
+            headers={"User-Agent": USER_AGENT},
             method="GET",
         )
         with urllib.request.urlopen(req, timeout=WEATHER_TIMEOUT) as resp:
@@ -368,12 +458,650 @@ def fetch_air_quality_summary(force=False):
 
 
 # ---------------------------------------------------------------------------
+# 헤이홈 Open API v3 (스마트홈 기기 조회 · 제어)
+# ---------------------------------------------------------------------------
+
+
+class HejHomeError(Exception):
+    """헤이홈 API 호출 실패. status 가 None 이면 네트워크·타임아웃 오류다."""
+
+    def __init__(self, message, status=None, code=None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+def hejhome_enabled():
+    return bool(HEJHOME_API_KEY)
+
+
+def _safe_json(raw):
+    if not raw:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+def hejhome_request(method, path, payload=None, timeout=None):
+    """헤이홈 Open API 호출. 실패하면 HejHomeError를 던진다."""
+    if not HEJHOME_API_KEY:
+        raise HejHomeError("HEJHOME_API_KEY 없음")
+    url = f"{HEJHOME_BASE_URL}{path}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "X-API-Key": HEJHOME_API_KEY,
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT,
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout or HEJHOME_TIMEOUT) as resp:
+            return resp.status, _safe_json(resp.read())
+    except urllib.error.HTTPError as e:
+        body = _safe_json(e.read())
+        code = (body or {}).get("code") if isinstance(body, dict) else None
+        raise HejHomeError(f"{method} {path} -> HTTP {e.code}", status=e.code, code=code)
+    except Exception as e:
+        raise HejHomeError(f"{method} {path} -> {e}")
+
+
+def normalize_device_name(name):
+    return re.sub(r"\s+", "", (name or "")).lower()
+
+
+def fetch_device_capabilities(device_id):
+    try:
+        _, body = hejhome_request("GET", f"/devices/{urllib.parse.quote(device_id, safe='')}/capabilities")
+    except HejHomeError as e:
+        print(f"[헤이홈 능력 조회 오류] {e}")
+        return []
+    caps = (body or {}).get("capabilities") or []
+    return [c for c in caps if isinstance(c, dict)]
+
+
+def fetch_devices(force=False):
+    """연결 계정의 기기 목록(+능력)을 돌려준다. 실패하면 직전 캐시를 쓴다."""
+    now_ts = time.time()
+    cached = hejhome_device_cache.get("devices") or []
+    if (
+        not force
+        and cached
+        and now_ts - hejhome_device_cache.get("fetched_at", 0) < HEJHOME_DEVICE_CACHE_SECONDS
+    ):
+        return cached
+
+    try:
+        _, body = hejhome_request("GET", "/devices")
+    except HejHomeError as e:
+        print(f"[헤이홈 기기 조회 오류] {e}")
+        return cached
+
+    previous = {dev.get("id"): dev for dev in cached}
+    devices = []
+    for item in (body or {}).get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        name = (item.get("name") or "").strip()
+        if not name or "허브" in name:
+            continue  # IR 허브 자체는 제어할 것이 없다
+        caps = fetch_device_capabilities(item.get("id"))
+        if not caps and previous.get(item.get("id")):
+            caps = previous[item["id"]].get("capabilities") or []
+        devices.append(
+            {
+                "id": item.get("id"),
+                "name": name,
+                "connection": item.get("connection") or "",
+                "capabilities": caps,
+            }
+        )
+
+    hejhome_device_cache["devices"] = devices
+    hejhome_device_cache["fetched_at"] = now_ts
+    return devices
+
+
+def parse_reported(reported):
+    """상태 조회의 reported 배열을 {능력: 값} 사전으로 평탄화한다."""
+    state = {}
+    for entry in reported or []:
+        if not isinstance(entry, dict):
+            continue
+        for key, value in entry.items():
+            if key in (
+                "reportedAt",
+                "receivedAt",
+                "fieldReportedAt",
+                "instance",
+                "readStatus",
+            ):
+                continue
+            state[key] = value
+    return state
+
+
+def fetch_device_states(force=False):
+    """모든 기기의 마지막 보고 상태를 {deviceId: state}로 돌려준다."""
+    now_ts = time.time()
+    cached = hejhome_state_cache.get("states") or {}
+    if (
+        not force
+        and cached
+        and now_ts - hejhome_state_cache.get("fetched_at", 0) < HEJHOME_STATE_CACHE_SECONDS
+    ):
+        return cached
+
+    try:
+        _, body = hejhome_request("GET", "/devices/states")
+    except HejHomeError as e:
+        print(f"[헤이홈 상태 조회 오류] {e}")
+        return cached
+
+    states = {}
+    for item in (body or {}).get("items") or []:
+        if isinstance(item, dict) and item.get("deviceId"):
+            states[item["deviceId"]] = parse_reported(item.get("reported"))
+    hejhome_state_cache["states"] = states
+    hejhome_state_cache["fetched_at"] = now_ts
+    return states
+
+
+def find_device(devices, query):
+    """기기 이름(또는 별칭)으로 기기를 찾는다. 공백 제거·소문자 비교."""
+    q = normalize_device_name(query)
+    if not q:
+        return None
+    normalized = [(dev, normalize_device_name(dev.get("name"))) for dev in devices]
+    for dev, name in normalized:
+        if name == q:
+            return dev
+    for dev, name in normalized:
+        if q in name:
+            return dev
+    for canonical, aliases in DEVICE_ALIASES.items():
+        if q == canonical or q in aliases:
+            for dev, name in normalized:
+                if canonical in name:
+                    return dev
+    return None
+
+
+def find_device_in_text(text, devices):
+    """문장 안에 언급된 기기를 찾는다 (기기 이름 → 별칭 순)."""
+    norm = normalize_device_name(text)
+    if not norm:
+        return None
+    normalized = [(dev, normalize_device_name(dev.get("name"))) for dev in devices]
+    for dev, name in normalized:
+        if name and name in norm:
+            return dev
+    for canonical, aliases in DEVICE_ALIASES.items():
+        if any(alias in norm for alias in aliases):
+            for dev, name in normalized:
+                if canonical in name:
+                    return dev
+    return None
+
+
+def device_action_text(device):
+    """기기 능력을 시스템 프롬프트에 넣을 한 줄 설명으로 만든다."""
+    types = {c.get("type"): c for c in device.get("capabilities") or [] if c.get("type")}
+    parts = []
+    if "onOff" in types:
+        parts.append("전원 켜기/끄기")
+    mode = types.get("mode") or {}
+    if mode:
+        values = "/".join(mode.get("values") or [])
+        parts.append(f"모드 {values}" if values else "모드")
+    temp = (types.get("targetTemperature") or {}).get("range") or {}
+    if temp:
+        try:
+            parts.append(f"목표온도 {int(temp['min'])}~{int(temp['max'])}도")
+        except (KeyError, TypeError, ValueError):
+            parts.append("목표온도")
+    fan = types.get("fanSpeed") or {}
+    if fan:
+        values = "/".join(fan.get("values") or [])
+        parts.append(f"풍량 {values}" if values else "풍량")
+    ir = types.get("irKey") or {}
+    if ir:
+        values = [v for v in (ir.get("values") or []) if v]
+        parts.append("IR 키: " + ", ".join(values))
+    return ", ".join(parts)
+
+
+def build_state_summary(devices, states):
+    lines = []
+    for dev in devices:
+        state = states.get(dev.get("id")) or {}
+        parts = []
+        online = (state.get("onlineStatus") or {}).get("online")
+        if online is False:
+            parts.append("오프라인")
+        if isinstance(state.get("onOff"), dict):
+            parts.append("전원 " + ("켜짐" if state["onOff"].get("on") else "꺼짐"))
+        if isinstance(state.get("mode"), dict) and state["mode"].get("current"):
+            current = state["mode"]["current"]
+            parts.append(MODE_LABELS.get(current, str(current)))
+        if isinstance(state.get("targetTemperature"), dict):
+            celsius = state["targetTemperature"].get("celsius")
+            if celsius is not None:
+                parts.append(f"목표 {float(celsius):g}도")
+        if isinstance(state.get("fanSpeed"), dict) and state["fanSpeed"].get("level"):
+            parts.append(f"풍량 {state['fanSpeed']['level']}")
+        if parts:
+            lines.append(f"- {dev.get('name')}: " + ", ".join(parts))
+        else:
+            lines.append(f"- {dev.get('name')}: 상태 값을 보고하지 않음(IR 기기는 상태 확인 불가)")
+    return "\n".join(lines)
+
+
+def build_device_block(devices, states=None):
+    lines = ["", "[헤이홈 스마트홈 기기 - control_device 도구로 제어]"]
+    for dev in devices:
+        actions = device_action_text(dev)
+        connection = " (IR 리모컨)" if dev.get("connection") == "IR" else ""
+        lines.append(f"- {dev.get('name')}{connection}: {actions or '제어 가능한 동작 없음'}")
+    lines.append(
+        "기기 제어 요청이면 반드시 control_device 도구를 호출하세요. 도구를 부르지 않고 켰다·껐다고 말하지 마세요."
+    )
+    lines.append(
+        "IR 기기(TV·선풍기·에어컨)는 켜짐/꺼짐을 확인할 수 없으니 '켰다/껐다'라고 단정하지 말고 신호를 보냈다고만 답하세요."
+    )
+    if states:
+        lines.append("[지금 기기 상태 - 헤이홈 보고값]")
+        lines.append(build_state_summary(devices, states))
+        lines.append("에어컨 상태는 허브가 마지막으로 보낸 설정값이라 실제와 조금 다를 수 있습니다.")
+    return "\n".join(lines)
+
+
+def looks_like_control(text, devices):
+    """기기 제어 요청인지 대략 판단한다 (LLM 도구 호출을 시도할지 결정)."""
+    if not text or not find_device_in_text(text, devices):
+        return False
+    if not any(verb in text for verb in CONTROL_VERBS):
+        return False
+    # "에어컨 켜져 있어?" 같은 상태 질문은 제어가 아니다
+    if text.strip().endswith("?"):
+        if re.search(r"(켜져|꺼져|상태|몇 도|뭐 있)", text) and not re.search(
+            r"(줘|해|바꿔|올려|내려|틀어|설정)", text
+        ):
+            return False
+    return True
+
+
+def needs_device_state(text):
+    if not text:
+        return False
+    return any(kw in text for kw in DEVICE_STATE_KEYWORDS)
+
+
+def parse_device_command(text, devices):
+    """LLM 도구 호출이 안 될 때 쓰는 규칙 기반 명령 해석. 실패하면 None."""
+    dev = find_device_in_text(text, devices)
+    if not dev:
+        return None
+    name = dev.get("name")
+    types = {c.get("type") for c in dev.get("capabilities") or []}
+    t = text
+
+    repeat = 1
+    for pattern in (
+        r"(\d+)\s*(?:번|회|칸|단계)",
+        r"볼륨\s*(\d+)",
+        r"(\d+)\s*(?:올려|내려|올리|내리|높여|낮춰)",
+    ):
+        m = re.search(pattern, t)
+        if m:
+            try:
+                repeat = max(1, min(HEJHOME_MAX_REPEAT, int(m.group(1))))
+            except ValueError:
+                repeat = 1
+            break
+
+    if "irKey" in types and "onOff" not in types:
+        key = None
+        if "볼륨" in t or "소리" in t:
+            if re.search(r"(올려|올리|키워|높여|크게)", t):
+                key = "volume_up"
+            elif re.search(r"(내려|내리|줄여|낮춰|작게)", t):
+                key = "volume down"
+        elif "채널" in t:
+            channel = re.search(r"채널\s*(\d+)", t) or re.search(r"(\d+)\s*번\s*채널", t)
+            if channel:
+                key = str(int(channel.group(1)))
+            elif re.search(r"(올려|올리|다음|높여)", t):
+                key = "channel_up"
+            elif re.search(r"(내려|내리|이전|낮춰)", t):
+                key = "channel_down"
+        elif "회전" in t:
+            key = "회전"
+        elif "모드" in t:
+            key = "모드"
+        elif re.search(r"(꺼|끄|켜|전원)", t):
+            key = "power"
+        if key:
+            if key.isdigit():
+                repeat = 1
+            return {"device": name, "action": "key", "key": key, "repeat": repeat}
+        return None
+
+    # 에어컨처럼 능력(onOff·mode·targetTemperature·fanSpeed)으로 제어하는 기기
+    if re.search(r"(꺼|끄|off)", t):
+        return {"device": name, "action": "off"}
+    temp = re.search(r"(\d{2})\s*도", t)
+    mode = None
+    if "냉방" in t or "시원" in t:
+        mode = "cool"
+    elif "난방" in t or "따뜻" in t:
+        mode = "heat"
+    elif "자동" in t:
+        mode = "auto"
+    fan = None
+    if re.search(r"(세게|강하게|강풍)", t):
+        fan = "HIGH"
+    elif re.search(r"(약하게|조용|미풍)", t):
+        fan = "LOW"
+    if re.search(r"(켜|전원|틀어)", t) or temp or mode or fan:
+        action = {"device": name, "action": "climate"}
+        if temp:
+            action["temperature"] = int(temp.group(1))
+        if mode:
+            action["mode"] = mode
+        if fan:
+            action["fan"] = fan
+        return action
+    return None
+
+
+def send_ir_key(device_id, key):
+    body = {"capability": "irKey", "command": "SEND", "arguments": {"key": key}}
+    path = f"/devices/{urllib.parse.quote(device_id, safe='')}/commands"
+    status, _ = hejhome_request("POST", path, body)
+    return status
+
+
+def send_control(device_id, desired):
+    path = f"/devices/{urllib.parse.quote(device_id, safe='')}/control"
+    try:
+        status, _ = hejhome_request("POST", path, {"desired": desired})
+        return status
+    except HejHomeError as e:
+        # instance 는 상태 보고에만 실리는 경우가 있어, 400이면 instance 없이 한 번 더 시도한다.
+        if e.status == 400 and any("instance" in item for item in desired):
+            stripped = [{k: v for k, v in item.items() if k != "instance"} for item in desired]
+            print("[헤이홈 제어] instance 없이 다시 시도")
+            status, _ = hejhome_request("POST", path, {"desired": stripped})
+            return status
+        raise
+
+
+def build_climate_desired(types, state, on, mode=None, temperature=None, fan=None):
+    """IR 에어컨은 onOff·mode·targetTemperature·fanSpeed를 한 요청에 함께 보낸다.
+
+    기기가 실제로 가진 능력만 desired에 담아 다른 기기(플러그 등)에 잘못된 값을 보내지 않는다.
+    """
+    state = state or {}
+    current_mode = (state.get("mode") or {}).get("current")
+    current_temp = (state.get("targetTemperature") or {}).get("celsius")
+    current_fan = (state.get("fanSpeed") or {}).get("level")
+
+    if temperature is None and current_temp is not None:
+        temperature = current_temp
+    mode = mode or current_mode
+    fan = fan or current_fan
+
+    desired = []
+    if "onOff" in types:
+        desired.append({"onOff": {"on": bool(on)}})
+
+    sent_mode = None
+    if "mode" in types:
+        sent_mode = mode or "cool"
+        mode_item = {"mode": {"current": sent_mode}}
+        instance = (types.get("mode") or {}).get("instance")
+        if instance:
+            mode_item["instance"] = instance
+        desired.append(mode_item)
+
+    sent_temperature = None
+    if "targetTemperature" in types and temperature is not None:
+        sent_temperature = temperature
+        desired.append({"targetTemperature": {"celsius": float(temperature)}})
+
+    sent_fan = None
+    if "fanSpeed" in types:
+        sent_fan = fan or "AUTO"
+        desired.append({"fanSpeed": {"level": sent_fan}})
+
+    return desired, sent_mode, sent_temperature, sent_fan
+
+
+def describe_ir_send(device_name, key, repeat=1):
+    label = KEY_LABELS.get(key, key)
+    if key == "power":
+        return f"{device_name}에 전원 신호를 보냈어. 켜짐·꺼짐은 직접 확인해 줘."
+    times = f"{repeat}번 " if repeat > 1 else ""
+    return f"{device_name}에 {label} 신호를 {times}보냈어. 실제 반영은 확인이 안 돼."
+
+
+def describe_climate(device_name, on, mode, temperature, fan):
+    if not on:
+        return f"{device_name}에 전원 끄기 신호를 보냈어. 잠시 뒤 앱에서 확인해 줘."
+    pieces = []
+    if temperature is not None:
+        pieces.append(f"{float(temperature):g}도")
+    if mode:
+        pieces.append(MODE_LABELS.get(mode, str(mode)))
+    if fan:
+        pieces.append(f"풍량 {fan}")
+    setting = " ".join(pieces) if pieces else "켜기"
+    return f"{device_name}에 {setting} 설정을 보냈어. 잠시 뒤 앱에서 확인해 줘."
+
+
+def hejhome_error_reply(error, device_name=None):
+    prefix = f"{device_name} " if device_name else ""
+    if error.status == 429:
+        return "헤이홈 호출 한도를 넘었어. 잠깐 뒤에 다시 말해 줘."
+    if error.status == 409:
+        return f"{prefix}기기가 아직 준비되지 않았어. 잠깐 뒤에 다시 해 줘."
+    if error.status in (401, 403):
+        return "헤이홈 연결에 문제가 있어서 기기를 제어하지 못했어."
+    if error.code == "DEVICE_OFFLINE" or error.status == 503:
+        return f"{prefix}기기가 오프라인이거나 잠시 문제가 있어. 조금 뒤에 다시 해 줘."
+    if error.status in (422, 501):
+        return f"{prefix}기기는 그 동작을 지원하지 않아."
+    if error.status == 404:
+        return "헤이홈에서 그 기기를 찾지 못했어."
+    return "지금은 기기 제어가 안 돼. 잠시 뒤 다시 말해 줘."
+
+
+def execute_action(devices, action, text=""):
+    """도구 호출(또는 규칙 해석) 결과를 실제 헤이홈 요청으로 옮기고, 안경에 띄울 문장을 돌려준다."""
+    name = str((action or {}).get("device") or "").strip()
+    device = find_device(devices, name)
+    if not device:
+        names = ", ".join(dev.get("name") for dev in devices)
+        return f"그 기기를 찾지 못했어. 지금 제어할 수 있는 기기는 {names}야."
+
+    device_name = device.get("name")
+    types = {c.get("type"): c for c in device.get("capabilities") or [] if c.get("type")}
+    act = str(action.get("action") or "").strip().lower()
+
+    try:
+        # LLM이 에어컨에 key=power를 고른 경우처럼 IR 키가 없는 기기는 전원 제어로 되돌린다
+        if act == "key" and "irKey" not in types:
+            chosen_key = str(action.get("key") or "").strip()
+            if chosen_key == "power":
+                act = "off" if re.search(r"(꺼|끄|off)", text or "") else "on"
+            else:
+                return f"{device_name}에는 그 키가 없어. 다시 말해 줘."
+
+        if act == "key" or (act in ("on", "off") and "irKey" in types and "onOff" not in types):
+            key = str(action.get("key") or "").strip()
+            if act in ("on", "off") and not key:
+                key = "power"
+            supported = (types.get("irKey") or {}).get("values") or []
+            if not key:
+                return f"{device_name}에 어떤 키를 보낼지 몰랐어. 다시 말해 줘."
+            if supported and key not in supported:
+                return f"{device_name}에는 {key} 키가 없어. 다시 말해 줘."
+            repeat = action.get("repeat") or 1
+            try:
+                repeat = max(1, min(HEJHOME_MAX_REPEAT, int(repeat)))
+            except (TypeError, ValueError):
+                repeat = 1
+            for _ in range(repeat):
+                send_ir_key(device.get("id"), key)
+            return describe_ir_send(device_name, key, repeat)
+
+        if act in ("on", "off", "climate"):
+            if not ({"onOff", "mode", "targetTemperature", "fanSpeed"} & set(types)):
+                return f"{device_name}는 켜고 끄는 기기가 아니야."
+            on = act != "off"
+            states = fetch_device_states()
+            state = states.get(device.get("id")) or {}
+            desired, mode, temperature, fan = build_climate_desired(
+                types,
+                state,
+                on,
+                mode=action.get("mode"),
+                temperature=action.get("temperature"),
+                fan=action.get("fan"),
+            )
+            send_control(device.get("id"), desired)
+            hejhome_state_cache["fetched_at"] = 0.0  # 다음 조회는 새로 읽는다
+            return describe_climate(device_name, on, mode, temperature, fan)
+
+        return f"{device_name}에 무엇을 할지 몰랐어. 다시 말해 줘."
+    except HejHomeError as e:
+        print(f"[헤이홈 제어 오류] {e} (status={e.status}, code={e.code})")
+        return hejhome_error_reply(e, device_name)
+
+
+def build_control_tools(devices):
+    names = [dev.get("name") for dev in devices if dev.get("name")]
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "control_device",
+                "description": (
+                    "헤이홈 스마트홈 기기를 제어합니다. 사용자가 가전을 켜거나 끄고, "
+                    "온도·모드·풍량·채널·음량·방향을 바꾸라고 하면 호출하세요."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "device": {
+                            "type": "string",
+                            "enum": names,
+                            "description": "제어할 기기 이름",
+                        },
+                        "action": {
+                            "type": "string",
+                            "enum": ["on", "off", "climate", "key"],
+                            "description": (
+                                "on/off는 전원, climate는 에어컨 설정(모드·온도·풍량), "
+                                "key는 IR 키 하나(채널·음량·방향 등)"
+                            ),
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["cool", "heat", "auto"],
+                            "description": "에어컨 모드",
+                        },
+                        "temperature": {
+                            "type": "integer",
+                            "minimum": 16,
+                            "maximum": 30,
+                            "description": "에어컨 목표 온도(섭씨)",
+                        },
+                        "fan": {
+                            "type": "string",
+                            "enum": ["AUTO", "LOW", "MEDIUM", "HIGH"],
+                            "description": "에어컨 풍량",
+                        },
+                        "key": {
+                            "type": "string",
+                            "description": (
+                                "IR 키 이름. 예: power, volume_up, volume down, channel_up, "
+                                "channel_down, navigate_up, ok, back, 회전, 모드"
+                            ),
+                        },
+                        "repeat": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": HEJHOME_MAX_REPEAT,
+                            "description": "같은 키를 보낼 횟수",
+                        },
+                    },
+                    "required": ["device", "action"],
+                },
+            },
+        }
+    ]
+
+
+def choose_action_with_llm(api_key, conversation, system_prompt, devices):
+    """Groq 도구 호출로 제어 동작을 고른다. (action, text)를 돌려준다.
+
+    도구 호출이 없으면 action은 None이고 text는 모델 답변이다. 호출 자체가 실패하면 둘 다 None.
+    """
+    if not api_key.startswith("gsk_") or not devices:
+        return None, None
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": [{"role": "system", "content": system_prompt}] + conversation,
+        "temperature": 0.2,
+        "max_tokens": 400,
+        "tools": build_control_tools(devices),
+        "tool_choice": "auto",
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=data,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": USER_AGENT,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+        message = result["choices"][0]["message"]
+        tool_calls = message.get("tool_calls") or []
+        text = (message.get("content") or "").strip()
+        if not tool_calls:
+            return None, text
+        arguments = tool_calls[0].get("function", {}).get("arguments") or "{}"
+        action = json.loads(arguments)
+        if not isinstance(action, dict):
+            return None, text
+        print(f"[헤이홈 도구 호출] {action}")
+        return action, text
+    except urllib.error.HTTPError as e:
+        print(f"[Groq 도구 호출 오류 {e.code}] {e.read().decode('utf-8', errors='replace')}")
+        return None, None
+    except Exception as e:
+        print(f"[Groq 도구 호출 오류] {e}")
+        return None, None
+
+
+# ---------------------------------------------------------------------------
 # 시스템 프롬프트
 # ---------------------------------------------------------------------------
 
 
 def build_system_prompt(
-    weather_requested=False, weather_summary=None, now=None, air_summary=None
+    weather_requested=False, weather_summary=None, now=None, air_summary=None, device_block=None
 ):
     now = now or kst_now()
     today = now.date()
@@ -433,6 +1161,9 @@ def build_system_prompt(
                 "날씨 앱이나 에어코리아에서 확인해 달라고 안내하세요. 농도를 지어내지 마세요."
             ),
         ]
+
+    if device_block:
+        lines.append(device_block)
 
     return "\n".join(lines)
 
@@ -523,7 +1254,7 @@ def call_groq(api_key, conversation, system_prompt):
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "EvenG2Agent/1.2",
+            "User-Agent": USER_AGENT,
         },
         method="POST",
     )
@@ -555,7 +1286,7 @@ def call_gemini(api_key, conversation, system_prompt):
     req = urllib.request.Request(
         url,
         data=data,
-        headers={"Content-Type": "application/json", "User-Agent": "EvenG2Agent/1.2"},
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
         method="POST",
     )
     try:
@@ -624,7 +1355,7 @@ def load_config():
 
 
 class CustomAgentHandler(http.server.BaseHTTPRequestHandler):
-    server_version = "EvenG2Agent/1.2"
+    server_version = SERVER_VERSION
 
     def _check_auth(self):
         expected = f"Bearer {self.server.connection_token}"
@@ -679,8 +1410,15 @@ class CustomAgentHandler(http.server.BaseHTTPRequestHandler):
         weather_requested = needs_weather(user_text)
         weather_summary = fetch_weather_summary() if weather_requested else None
         air_summary = fetch_air_quality_summary() if needs_air_quality(user_text) else None
+
+        devices = fetch_devices() if hejhome_enabled() else []
+        device_block = None
+        if devices:
+            states = fetch_device_states() if needs_device_state(user_text) else None
+            device_block = build_device_block(devices, states)
+
         system_prompt = build_system_prompt(
-            weather_requested, weather_summary, air_summary=air_summary
+            weather_requested, weather_summary, air_summary=air_summary, device_block=device_block
         )
 
         with history_lock:
@@ -695,7 +1433,27 @@ class CustomAgentHandler(http.server.BaseHTTPRequestHandler):
             print(f"[날씨 주입] {'성공' if weather_summary else '실패'}")
         if needs_air_quality(user_text):
             print(f"[미세먼지 주입] {'성공' if air_summary else '실패'}")
-        reply, ok = call_llm(self.server.api_key, conversation, system_prompt)
+        if device_block:
+            print(f"[헤이홈 기기 주입] {len(devices)}대")
+
+        reply = None
+        ok = True
+        if devices and looks_like_control(user_text, devices):
+            action, llm_text = choose_action_with_llm(
+                self.server.api_key, conversation, system_prompt, devices
+            )
+            if action:
+                reply = execute_action(devices, action, user_text)
+            else:
+                fallback = parse_device_command(user_text, devices)
+                if fallback:
+                    print(f"[헤이홈 규칙 해석] {fallback}")
+                    reply = execute_action(devices, fallback, user_text)
+                elif llm_text:
+                    reply = llm_text
+
+        if not reply:
+            reply, ok = call_llm(self.server.api_key, conversation, system_prompt)
         print(f"[AI 답변] {reply}")
 
         if ok:
