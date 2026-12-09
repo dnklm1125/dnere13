@@ -36,6 +36,13 @@ WEATHER_URL = (
     "&timezone=Asia%2FSeoul&forecast_days=3"
 )
 
+AIR_QUALITY_URL = (
+    "https://air-quality-api.open-meteo.com/v1/air-quality"
+    f"?latitude={DEFAULT_LATITUDE}&longitude={DEFAULT_LONGITUDE}"
+    "&current=pm10,pm2_5"
+    "&timezone=Asia%2FSeoul"
+)
+
 BASE_SYSTEM_PROMPT = (
     "당신은 이븐 리얼리티즈 G2 스마트 안경에 연결된 AI 비서입니다. "
     "안경의 작은 초록색 화면에 텍스트만 표시되므로, 마크다운 기호(*, #, **) 없이 "
@@ -107,9 +114,12 @@ WEATHER_CODE_TEXT = {
 RAIN_CODES = {51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 99}
 SNOW_CODES = {71, 73, 75, 77, 85, 86}
 
+AIR_KEYWORDS = ["미세먼지", "초미세먼지", "황사", "공기질", "대기질", "공기 나쁘"]
+
 chat_history = []
 history_lock = threading.Lock()
 weather_cache = {"fetched_at": 0.0, "summary": None}
+air_cache = {"fetched_at": 0.0, "summary": None}
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +154,47 @@ def needs_weather(text):
     if re.search(r"비(?=\s|$|[?!.,~])", text):
         return True
     return False
+
+
+def needs_air_quality(text):
+    if not text:
+        return False
+    return any(kw in text for kw in AIR_KEYWORDS)
+
+
+def pm_grade(value, kind):
+    """환경부 기준 대기질 등급 (kind: 'pm10' 또는 'pm2_5')."""
+    if kind == "pm10":
+        limits = (30, 80, 150)
+    else:
+        limits = (15, 35, 75)
+    if value <= limits[0]:
+        return "좋음"
+    if value <= limits[1]:
+        return "보통"
+    if value <= limits[2]:
+        return "나쁨"
+    return "매우나쁨"
+
+
+def format_air_quality(data, now=None):
+    now = now or kst_now()
+    current = data.get("current") or {}
+    lines = [
+        f"기준 위치: {DEFAULT_LOCATION}",
+        f"조회 시각: {now.strftime('%Y-%m-%d %H:%M')} KST",
+    ]
+    pm10 = current.get("pm10")
+    pm25 = current.get("pm2_5")
+    if pm10 is not None:
+        pm10 = float(pm10)
+        lines.append(f"미세먼지(PM10): {pm10:.0f} 마이크로그램/세제곱미터, {pm_grade(pm10, 'pm10')}")
+    if pm25 is not None:
+        pm25 = float(pm25)
+        lines.append(f"초미세먼지(PM2.5): {pm25:.0f} 마이크로그램/세제곱미터, {pm_grade(pm25, 'pm2_5')}")
+    if pm10 is None and pm25 is None:
+        return None
+    return "\n".join(lines)
 
 
 def describe_code(code):
@@ -289,12 +340,41 @@ def fetch_weather_summary(force=False):
     return summary
 
 
+def fetch_air_quality_summary(force=False):
+    """Open-Meteo 대기질 API로 삼송동 미세먼지를 받아 요약한다. 실패하면 None."""
+    now_ts = time.time()
+    cached = air_cache.get("summary")
+    if not force and cached and now_ts - air_cache.get("fetched_at", 0) < WEATHER_CACHE_SECONDS:
+        return cached
+
+    try:
+        req = urllib.request.Request(
+            AIR_QUALITY_URL,
+            headers={"User-Agent": "EvenG2Agent/1.2"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=WEATHER_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        summary = format_air_quality(data)
+    except Exception as e:
+        print(f"[대기질 API 오류] {e}")
+        return None
+
+    if not summary:
+        return None
+    air_cache["summary"] = summary
+    air_cache["fetched_at"] = now_ts
+    return summary
+
+
 # ---------------------------------------------------------------------------
 # 시스템 프롬프트
 # ---------------------------------------------------------------------------
 
 
-def build_system_prompt(weather_requested=False, weather_summary=None, now=None):
+def build_system_prompt(
+    weather_requested=False, weather_summary=None, now=None, air_summary=None
+):
     now = now or kst_now()
     today = now.date()
     tomorrow = today + datetime.timedelta(days=1)
@@ -334,6 +414,23 @@ def build_system_prompt(weather_requested=False, weather_summary=None, now=None)
             (
                 "지금 실시간 날씨를 불러오지 못했습니다. 기온이나 강수 확률을 지어내지 말고, "
                 "잠시 후 다시 물어봐 달라고 짧게 안내하세요. 기본 위치는 삼송동입니다."
+            ),
+        ]
+
+    if air_summary:
+        lines += [
+            "",
+            "[실시간 미세먼지 - Open-Meteo Air Quality] (환경부 기준 등급)",
+            air_summary,
+            "미세먼지나 초미세먼지를 물으면 이 수치와 등급으로 답하고, 없는 값은 지어내지 마세요.",
+        ]
+    elif weather_requested:
+        lines += [
+            "",
+            "[미세먼지 데이터 없음]",
+            (
+                "미세먼지나 초미세먼지 농도를 물으면, 지금 수치는 조회되지 않는다고 짧게 밝히고 "
+                "날씨 앱이나 에어코리아에서 확인해 달라고 안내하세요. 농도를 지어내지 마세요."
             ),
         ]
 
@@ -581,7 +678,10 @@ class CustomAgentHandler(http.server.BaseHTTPRequestHandler):
 
         weather_requested = needs_weather(user_text)
         weather_summary = fetch_weather_summary() if weather_requested else None
-        system_prompt = build_system_prompt(weather_requested, weather_summary)
+        air_summary = fetch_air_quality_summary() if needs_air_quality(user_text) else None
+        system_prompt = build_system_prompt(
+            weather_requested, weather_summary, air_summary=air_summary
+        )
 
         with history_lock:
             history_snapshot = list(chat_history)
@@ -593,6 +693,8 @@ class CustomAgentHandler(http.server.BaseHTTPRequestHandler):
         print(f"\n[안경 질문] {user_text}")
         if weather_requested:
             print(f"[날씨 주입] {'성공' if weather_summary else '실패'}")
+        if needs_air_quality(user_text):
+            print(f"[미세먼지 주입] {'성공' if air_summary else '실패'}")
         reply, ok = call_llm(self.server.api_key, conversation, system_prompt)
         print(f"[AI 답변] {reply}")
 
