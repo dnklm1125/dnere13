@@ -712,6 +712,12 @@ def build_device_block(devices, states=None):
     lines.append(
         "IR 기기(TV·선풍기·에어컨)는 켜짐/꺼짐을 확인할 수 없으니 '켰다/껐다'라고 단정하지 말고 신호를 보냈다고만 답하세요."
     )
+    lines.append(
+        "기기로 무엇을 할 수 있는지(TV 뭐 있어? 같은 질문) 물으면 위 목록의 동작을 기기 이름과 함께 짧게 알려주세요."
+    )
+    lines.append(
+        "IR 키 이름(power, volume_up, channel_down 등)은 그대로 읽지 말고 전원·음량·채널 같은 쉬운 말로 바꿔 1~2문장으로 답하세요."
+    )
     if states:
         lines.append("[지금 기기 상태 - 헤이홈 보고값]")
         lines.append(build_state_summary(devices, states))
