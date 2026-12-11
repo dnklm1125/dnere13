@@ -13,7 +13,7 @@ import urllib.request
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 PORT = int(os.environ.get("PORT", "8000"))
-SERVER_VERSION = "EvenG2Agent/1.3"
+SERVER_VERSION = "EvenG2Agent/1.4"
 USER_AGENT = SERVER_VERSION
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
@@ -29,6 +29,13 @@ WEATHER_CACHE_SECONDS = 600
 HEJHOME_TIMEOUT = 6
 MAX_CONTEXT_MESSAGES = 12
 MAX_HISTORY_MESSAGES = 20
+# Groq 무료 플랜은 gpt-oss-120b 기준 분당 8,000 토큰(요청 1건의 상한이기도 하다).
+# 프롬프트·대화·max_tokens 예약분이 모두 여기에 들어가므로 넉넉히 잘라 둔다.
+CONVERSATION_CHAR_BUDGET = 4500
+GROQ_MAX_OUTPUT_TOKENS = 700
+GROQ_TIMEOUT = 30
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+RETRYABLE_GROQ_STATUSES = (400, 413, 422, 500, 502, 503)
 
 WEATHER_URL = (
     "https://api.open-meteo.com/v1/forecast"
@@ -133,11 +140,38 @@ HEJHOME_STATE_CACHE_SECONDS = 60
 HEJHOME_MAX_REPEAT = 10
 
 # 기기 이름 별칭. 키는 헤이홈 기기 이름을 공백 제거·소문자로 만든 값과 비교한다.
+# 한국어 음성인식(STT)이 흔히 다르게 받아쓰는 형태를 함께 넣는다.
 DEVICE_ALIASES = {
-    "tv": ("tv", "티비", "텔레비전", "테레비", "텔레비"),
-    "에어컨": ("에어컨", "에어콘", "에어컨디셔너", "냉방기"),
-    "선풍기": ("선풍기", "서큘레이터"),
+    "tv": (
+        "tv",
+        "티비",
+        "티브이",
+        "티브",
+        "티피",
+        "티뷔",
+        "텔레비전",
+        "텔레비젼",
+        "테레비",
+        "텔레비",
+        "ㅌㅂ",
+    ),
+    "에어컨": (
+        "에어컨",
+        "에어콘",
+        "에어컨디셔너",
+        "에어컨디셔닝",
+        "에어콘디셔너",
+        "에컨",
+        "냉방기",
+    ),
+    "선풍기": ("선풍기", "선풍", "서큘레이터", "써큘레이터", "팬"),
 }
+
+# 기기 이름 없이도 기능만으로 대상 기기를 특정할 수 있는 말들
+VOLUME_WORDS = ("볼륨", "음량", "소리", "소음")
+CHANNEL_WORDS = ("채널", "방송")
+ROTATE_WORDS = ("회전", "좌우", "스윙")
+TEMPERATURE_WORDS = ("냉방", "난방", "온도", "풍량", "시원", "따뜻", "제습", "몇도")
 
 CONTROL_VERBS = (
     "켜",
@@ -150,6 +184,7 @@ CONTROL_VERBS = (
     "높여",
     "낮춰",
     "줄여",
+    "키워",
     "틀어",
     "멈춰",
     "바꿔",
@@ -165,6 +200,10 @@ CONTROL_VERBS = (
     "약하게",
     "조용",
     "전원",
+    "해줘",
+    "해 줘",
+    "설정해",
+    "도로",
 )
 
 DEVICE_STATE_KEYWORDS = (
@@ -700,15 +739,34 @@ def build_state_summary(devices, states):
     return "\n".join(lines)
 
 
-def build_device_block(devices, states=None):
-    lines = ["", "[헤이홈 스마트홈 기기 - control_device 도구로 제어]"]
+def build_device_block(devices, states=None, tool_mode=True):
+    """시스템 프롬프트에 넣을 기기 목록 블록.
+
+    tool_mode=True : control_device 도구를 쓸 수 있는 호출(도구 호출용 프롬프트)
+    tool_mode=False: 도구가 없는 일반 LLM 호출용. 내부 도구 지시문을 넣지 않는다.
+    """
+    header = (
+        "[헤이홈 스마트홈 기기 - control_device 도구로 제어]"
+        if tool_mode
+        else "[헤이홈 스마트홈 기기 목록 - 참고용]"
+    )
+    lines = ["", header]
     for dev in devices:
         actions = device_action_text(dev)
         connection = " (IR 리모컨)" if dev.get("connection") == "IR" else ""
         lines.append(f"- {dev.get('name')}{connection}: {actions or '제어 가능한 동작 없음'}")
-    lines.append(
-        "기기 제어 요청이면 반드시 control_device 도구를 호출하세요. 도구를 부르지 않고 켰다·껐다고 말하지 마세요."
-    )
+    if tool_mode:
+        lines.append(
+            "기기 제어 요청이면 반드시 control_device 도구를 호출하세요. 도구를 부르지 않고 켰다·껐다고 말하지 마세요."
+        )
+    else:
+        lines.append(
+            "아래 목록은 질문에 답할 때 참고만 하세요. 지금은 기기를 직접 제어하는 도구가 없으니, "
+            "켰다·껐다거나 신호를 보냈다고 절대 말하지 마세요."
+        )
+        lines.append(
+            "기기를 켜거나 끄라는 요청인데 어느 기기인지 분명하지 않으면, 기기 이름을 짧게 되물으세요."
+        )
     lines.append(
         "IR 기기(TV·선풍기·에어컨)는 켜짐/꺼짐을 확인할 수 없으니 '켰다/껐다'라고 단정하지 말고 신호를 보냈다고만 답하세요."
     )
@@ -725,19 +783,135 @@ def build_device_block(devices, states=None):
     return "\n".join(lines)
 
 
-def looks_like_control(text, devices):
-    """기기 제어 요청인지 대략 판단한다 (LLM 도구 호출을 시도할지 결정)."""
-    if not text or not find_device_in_text(text, devices):
+def is_device_state_question(text):
+    """'에어컨 켜져 있어?', '몇 도야?' 같은 상태 질문인지 본다 (제어가 아니다)."""
+    stripped = (text or "").strip()
+    if not stripped.endswith("?"):
         return False
-    if not any(verb in text for verb in CONTROL_VERBS):
+    if not re.search(r"(켜져|꺼져|상태|몇\s*도|뭐\s*있|어때|알려)", stripped):
         return False
-    # "에어컨 켜져 있어?" 같은 상태 질문은 제어가 아니다
-    if text.strip().endswith("?"):
-        if re.search(r"(켜져|꺼져|상태|몇 도|뭐 있)", text) and not re.search(
-            r"(줘|해|바꿔|올려|내려|틀어|설정)", text
-        ):
-            return False
+    if re.search(r"(줘|해줘|해|바꿔|올려|내려|틀어|설정|맞춰)", stripped):
+        return False
     return True
+
+
+def has_control_word(text):
+    return any(verb in text for verb in CONTROL_VERBS)
+
+
+def find_device_by_capability(text, devices):
+    """기기 이름이 없어도 기능(볼륨·채널·회전·온도)만으로 기기를 특정한다.
+
+    후보가 정확히 한 대일 때만 그 기기를 돌려주고, 여러 대면 None(모호함)을 돌려준다.
+    """
+    norm = normalize_device_name(text)
+    if not norm or not devices:
+        return None
+
+    wanted_keys = set()
+    wanted_caps = set()
+    if any(word in norm for word in VOLUME_WORDS):
+        wanted_keys |= {"volume_up", "volume down"}
+    if any(word in norm for word in CHANNEL_WORDS):
+        wanted_keys |= {"channel_up", "channel_down"}
+    if any(word in norm for word in ROTATE_WORDS):
+        wanted_keys |= {"회전", "swing_mode"}
+    if re.search(r"\d+\s*도", norm) or any(word in norm for word in TEMPERATURE_WORDS):
+        wanted_caps |= {"mode", "targetTemperature", "fanSpeed"}
+    if not wanted_keys and not wanted_caps:
+        return None
+
+    candidates = []
+    for dev in devices:
+        types = {c.get("type"): c for c in dev.get("capabilities") or [] if c.get("type")}
+        dev_keys = set((types.get("irKey") or {}).get("values") or [])
+        if (wanted_keys & dev_keys) or (wanted_caps & set(types)):
+            candidates.append(dev)
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def devices_mentioned_in_text(text, devices):
+    """문장에 언급된 기기들을 모두 돌려준다 (기기 이름·별칭)."""
+    found = []
+    norm = normalize_device_name(text)
+    if not norm:
+        return found
+    for dev in devices:
+        name = normalize_device_name(dev.get("name"))
+        if name and name in norm:
+            found.append(dev)
+            continue
+        for canonical, aliases in DEVICE_ALIASES.items():
+            if canonical in name and any(alias in norm for alias in aliases):
+                found.append(dev)
+                break
+    return found
+
+
+def find_device_in_conversation(conversation, devices, window=4):
+    """직전 사용자 말에서 언급된 기기를 찾는다 (한 메시지에 한 대만 나온 경우)."""
+    user_messages = [
+        msg
+        for msg in (conversation or [])
+        if isinstance(msg, dict) and msg.get("role") == "user"
+    ]
+    for msg in reversed(user_messages[-window:]):
+        found = devices_mentioned_in_text(msg.get("content") or "", devices)
+        if len(found) == 1:
+            return found[0]
+    return None
+
+
+def detect_control_intent(text, devices, conversation=None):
+    """제어 요청인지 판단하고 대상 기기를 정한다.
+
+    kind: "control"(기기 확정) / "ambiguous"(제어인데 기기를 모름) / "none"
+    """
+    if not text or not devices:
+        return {"kind": "none"}
+    if is_device_state_question(text):
+        return {"kind": "none"}
+
+    device = find_device_in_text(text, devices)
+    if device:
+        if has_control_word(text):
+            return {"kind": "control", "device": device, "source": "name"}
+        return {"kind": "none"}
+
+    if not has_control_word(text):
+        return {"kind": "none"}
+
+    device = find_device_by_capability(text, devices)
+    if device:
+        return {"kind": "control", "device": device, "source": "capability"}
+
+    device = find_device_in_conversation(conversation, devices)
+    if device:
+        return {"kind": "control", "device": device, "source": "context"}
+
+    return {"kind": "ambiguous"}
+
+
+def looks_like_control(text, devices, conversation=None):
+    """기기 제어 요청인지 판단한다 (LLM 도구 호출을 시도할지 결정)."""
+    return detect_control_intent(text, devices, conversation)["kind"] == "control"
+
+
+def clarify_reply(text, devices):
+    """어느 기기인지 모를 때 짧게 되묻는 문장."""
+    names = [dev.get("name") for dev in devices if dev.get("name")]
+    if not names:
+        return "어떤 기기를 제어할까? 기기 이름을 말해 줘."
+    listed = ", ".join(names)
+    if re.search(r"(꺼|끄|off|종료|멈춰)", text or ""):
+        action = "끌까"
+    elif re.search(r"(켜|틀어|on|시작)", text or ""):
+        action = "켤까"
+    else:
+        action = "제어할까"
+    return f"어떤 기기를 {action}? {listed} 중에서 말해 줘."
 
 
 def needs_device_state(text):
@@ -746,9 +920,9 @@ def needs_device_state(text):
     return any(kw in text for kw in DEVICE_STATE_KEYWORDS)
 
 
-def parse_device_command(text, devices):
+def parse_device_command(text, devices, device=None):
     """LLM 도구 호출이 안 될 때 쓰는 규칙 기반 명령 해석. 실패하면 None."""
-    dev = find_device_in_text(text, devices)
+    dev = device or find_device_in_text(text, devices)
     if not dev:
         return None
     name = dev.get("name")
@@ -1053,24 +1227,28 @@ def build_control_tools(devices):
     ]
 
 
-def choose_action_with_llm(api_key, conversation, system_prompt, devices):
+def choose_action_with_llm(api_key, conversation, system_prompt, devices, device_hint=None):
     """Groq 도구 호출로 제어 동작을 고른다. (action, text)를 돌려준다.
 
     도구 호출이 없으면 action은 None이고 text는 모델 답변이다. 호출 자체가 실패하면 둘 다 None.
+    device_hint 를 주면 모델이 기기를 비워 돌려줘도 그 기기로 채운다.
     """
     if not api_key.startswith("gsk_") or not devices:
         return None, None
+    messages = [{"role": "system", "content": system_prompt}] + conversation
     payload = {
         "model": GROQ_MODEL,
-        "messages": [{"role": "system", "content": system_prompt}] + conversation,
+        "messages": messages,
         "temperature": 0.2,
         "max_tokens": 400,
         "tools": build_control_tools(devices),
         "tool_choice": "auto",
     }
+    if GROQ_MODEL.startswith("openai/gpt-oss"):
+        payload["reasoning_effort"] = "low"
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        "https://api.groq.com/openai/v1/chat/completions",
+        GROQ_URL,
         data=data,
         headers={
             "Content-Type": "application/json",
@@ -1080,7 +1258,7 @@ def choose_action_with_llm(api_key, conversation, system_prompt, devices):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=GROQ_TIMEOUT) as resp:
             result = json.loads(resp.read().decode("utf-8"))
         message = result["choices"][0]["message"]
         tool_calls = message.get("tool_calls") or []
@@ -1088,16 +1266,23 @@ def choose_action_with_llm(api_key, conversation, system_prompt, devices):
         if not tool_calls:
             return None, text
         arguments = tool_calls[0].get("function", {}).get("arguments") or "{}"
-        action = json.loads(arguments)
+        try:
+            action = json.loads(arguments)
+        except json.JSONDecodeError:
+            print(f"[헤이홈 도구 호출 해석 실패] {arguments[:200]}")
+            return None, text
         if not isinstance(action, dict):
             return None, text
+        if device_hint and not str(action.get("device") or "").strip():
+            action["device"] = device_hint
         print(f"[헤이홈 도구 호출] {action}")
         return action, text
     except urllib.error.HTTPError as e:
-        print(f"[Groq 도구 호출 오류 {e.code}] {e.read().decode('utf-8', errors='replace')}")
+        _record_groq_http_error(e, "tool")
         return None, None
     except Exception as e:
-        print(f"[Groq 도구 호출 오류] {e}")
+        print(f"[Groq 도구 호출 오류] {type(e).__name__}: {e}")
+        _record_llm_error("groq", None, message=f"tool: {type(e).__name__}: {e}"[:200])
         return None, None
 
 
@@ -1244,18 +1429,53 @@ def to_gemini_contents(conversation):
 # LLM 호출
 # ---------------------------------------------------------------------------
 
+# 마지막 LLM 오류 정보. /v1/debug/last-llm-error 로 확인한다 (진단용, 키·payload 는 담지 않는다).
+last_llm_error = {}
 
-def call_groq(api_key, conversation, system_prompt):
-    messages = [{"role": "system", "content": system_prompt}] + conversation
-    payload = {
-        "model": GROQ_MODEL,
-        "messages": messages,
-        "temperature": 0.7,
-        "max_tokens": 800,
-    }
+
+def _record_llm_error(provider, status=None, code=None, err_type=None, message=None):
+    last_llm_error.clear()
+    last_llm_error.update(
+        {
+            "provider": provider,
+            "status": status,
+            "code": code,
+            "type": err_type,
+            "message": (message or "")[:300],
+            "at": kst_now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+    )
+
+
+def _record_groq_http_error(error, stage):
+    """HTTPError 본문을 읽어 기록한다. 재시도할 가치가 있으면 True."""
+    raw = ""
+    try:
+        raw = error.read().decode("utf-8", errors="replace")
+    except Exception:
+        pass
+    detail = {}
+    try:
+        body = json.loads(raw)
+        err = body.get("error") if isinstance(body, dict) else None
+        if isinstance(err, dict):
+            detail = {
+                "code": err.get("code"),
+                "err_type": err.get("type"),
+                "message": err.get("message"),
+            }
+    except Exception:
+        pass
+    _record_llm_error("groq", error.code, **detail)
+    print(f"[Groq API 오류 {stage} {error.code}] {raw[:600]}")
+    return error.code in RETRYABLE_GROQ_STATUSES
+
+
+def _groq_reply(api_key, payload):
+    """Groq 를 호출해 답변 본문을 돌려준다 (비어 있으면 빈 문자열)."""
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
-        "https://api.groq.com/openai/v1/chat/completions",
+        GROQ_URL,
         data=data,
         headers={
             "Content-Type": "application/json",
@@ -1264,18 +1484,80 @@ def call_groq(api_key, conversation, system_prompt):
         },
         method="POST",
     )
+    with urllib.request.urlopen(req, timeout=GROQ_TIMEOUT) as resp:
+        result = json.loads(resp.read().decode("utf-8"))
+    message = result["choices"][0]["message"]
+    return (message.get("content") or "").strip()
+
+
+def llm_error_reply(status=None, code=None):
+    """LLM 오류를 안경에 띄울 자연스러운 한국어로 바꾼다 (상태코드 노출 금지)."""
+    if status == 413:
+        return "질문이 너무 길었어. 짧게 다시 말해 줘."
+    if status == 429 or code == "rate_limit_exceeded":
+        return "AI가 잠깐 붐비네. 조금 있다가 다시 말해 줘."
+    if status in (401, 403):
+        return "AI 연결에 문제가 있어서 지금은 답할 수 없어. 잠시 뒤에 다시 해 줘."
+    if status and status >= 500:
+        return "AI 서버가 잠깐 불안정해. 조금 뒤에 다시 말해 줘."
+    return "지금은 답을 못 만들었어. 다시 한 번 말해 줘."
+
+
+def trim_conversation(conversation, budget=CONVERSATION_CHAR_BUDGET):
+    """오래된 대화부터 덜어내 한 요청의 크기를 줄인다 (마지막 질문은 남긴다)."""
+    trimmed = list(conversation or [])
+    while len(trimmed) > 1 and sum(len(m.get("content") or "") for m in trimmed) > budget:
+        trimmed.pop(0)
+    return trimmed
+
+
+def call_groq(api_key, conversation, system_prompt):
+    """Groq 채팅 호출. 실패하면 자연스러운 한국어 안내로 돌려준다.
+
+    Groq 무료 플랜은 요청 1건의 크기가 분당 토큰 한도(8,000)를 넘으면 413/400을 돌려주고,
+    모델이 답을 비우는 경우도 있다. 그럴 때는 시스템 프롬프트와 마지막 질문만 담은
+    작은 payload로 한 번 더 시도한다(간소화 재시도).
+    """
+    messages = [{"role": "system", "content": system_prompt}] + conversation
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": messages,
+        "temperature": 0.7,
+        "max_tokens": GROQ_MAX_OUTPUT_TOKENS,
+    }
+    if GROQ_MODEL.startswith("openai/gpt-oss"):
+        payload["reasoning_effort"] = "low"
+
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-        reply = result["choices"][0]["message"]["content"].strip()
-        return reply, True
+        reply = _groq_reply(api_key, payload)
+        if reply:
+            return reply, True
+        print("[Groq 빈 응답] 간소화된 요청으로 다시 시도")
     except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="replace")
-        print(f"[Groq API 오류 {e.code}] {err_body}")
-        return f"AI 호출 중 오류가 발생했습니다. ({e.code})", False
+        if not _record_groq_http_error(e, "chat"):
+            return llm_error_reply(e.code), False
+        print("[Groq] 간소화된 요청으로 다시 시도")
     except Exception as e:
-        print(f"[오류] {e}")
-        return "AI 서버 연결 중 오류가 발생했습니다.", False
+        print(f"[Groq 연결 오류] {type(e).__name__}: {e}")
+        _record_llm_error("groq", None, message=f"{type(e).__name__}: {e}"[:200])
+
+    last_user = conversation[-1] if conversation else {"role": "user", "content": "안녕"}
+    retry_payload = {
+        "model": GROQ_MODEL,
+        "messages": [{"role": "system", "content": BASE_SYSTEM_PROMPT}, last_user],
+    }
+    try:
+        reply = _groq_reply(api_key, retry_payload)
+        if reply:
+            return reply, True
+        return "지금 답을 만들지 못했어. 다시 한 번 말해 줘.", False
+    except urllib.error.HTTPError as e:
+        _record_groq_http_error(e, "chat-retry")
+        return llm_error_reply(e.code), False
+    except Exception as e:
+        print(f"[Groq 연결 오류] {type(e).__name__}: {e}")
+        _record_llm_error("groq", None, message=f"{type(e).__name__}: {e}"[:200])
+        return "AI 서버에 잠깐 연결이 안 됐어. 조금 뒤에 다시 말해 줘.", False
 
 
 def call_gemini(api_key, conversation, system_prompt):
@@ -1382,7 +1664,14 @@ class CustomAgentHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path in ("/", "/health"):
-            self._send_json(200, {"status": "ok", "service": "even-g2-agent"})
+            self._send_json(
+                200, {"status": "ok", "service": "even-g2-agent", "version": SERVER_VERSION}
+            )
+            return
+        if path == "/v1/debug/last-llm-error":
+            if not self._check_auth():
+                return
+            self._send_json(200, last_llm_error or {})
             return
         if path == "/v1/models":
             if not self._check_auth():
@@ -1418,20 +1707,28 @@ class CustomAgentHandler(http.server.BaseHTTPRequestHandler):
         air_summary = fetch_air_quality_summary() if needs_air_quality(user_text) else None
 
         devices = fetch_devices() if hejhome_enabled() else []
-        device_block = None
+        device_block_tool = None
+        device_block_plain = None
         if devices:
             states = fetch_device_states() if needs_device_state(user_text) else None
-            device_block = build_device_block(devices, states)
+            device_block_tool = build_device_block(devices, states, tool_mode=True)
+            device_block_plain = build_device_block(devices, states, tool_mode=False)
 
         system_prompt = build_system_prompt(
-            weather_requested, weather_summary, air_summary=air_summary, device_block=device_block
+            weather_requested, weather_summary, air_summary=air_summary, device_block=device_block_tool
+        )
+        plain_prompt = build_system_prompt(
+            weather_requested, weather_summary, air_summary=air_summary, device_block=device_block_plain
         )
 
         with history_lock:
             history_snapshot = list(chat_history)
         base = prior if prior else history_snapshot
-        conversation = merge_consecutive(
-            [dict(m) for m in base[-MAX_CONTEXT_MESSAGES:]] + [{"role": "user", "content": user_text}]
+        conversation = trim_conversation(
+            merge_consecutive(
+                [dict(m) for m in base[-MAX_CONTEXT_MESSAGES:]]
+                + [{"role": "user", "content": user_text}]
+            )
         )
 
         print(f"\n[안경 질문] {user_text}")
@@ -1439,27 +1736,50 @@ class CustomAgentHandler(http.server.BaseHTTPRequestHandler):
             print(f"[날씨 주입] {'성공' if weather_summary else '실패'}")
         if needs_air_quality(user_text):
             print(f"[미세먼지 주입] {'성공' if air_summary else '실패'}")
-        if device_block:
+        if devices:
             print(f"[헤이홈 기기 주입] {len(devices)}대")
 
         reply = None
         ok = True
-        if devices and looks_like_control(user_text, devices):
+        intent = detect_control_intent(user_text, devices, conversation) if devices else {"kind": "none"}
+
+        if intent["kind"] == "ambiguous":
+            # 제어 요청인데 어느 기기인지 모를 때: LLM·도구 호출 없이 짧게 되묻는다
+            reply = clarify_reply(user_text, devices)
+            print(f"[헤이홈 기기 되묻기] {reply}")
+        elif intent["kind"] == "control":
+            target = intent.get("device") or {}
+            target_name = target.get("name")
+            control_prompt = system_prompt
+            if target_name and intent.get("source") != "name":
+                control_prompt = (
+                    system_prompt
+                    + f"\n\n[이번 요청의 대상 기기]\n사용자가 기기 이름을 말하지 않았지만 '{target_name}'로 정해졌습니다. "
+                    f"control_device 도구의 device는 '{target_name}'로 하세요."
+                )
             action, llm_text = choose_action_with_llm(
-                self.server.api_key, conversation, system_prompt, devices
+                self.server.api_key,
+                conversation,
+                control_prompt,
+                devices,
+                device_hint=target_name,
             )
             if action:
+                if target_name and not str(action.get("device") or "").strip():
+                    action["device"] = target_name
                 reply = execute_action(devices, action, user_text)
             else:
-                fallback = parse_device_command(user_text, devices)
+                fallback = parse_device_command(user_text, devices, device=target)
                 if fallback:
                     print(f"[헤이홈 규칙 해석] {fallback}")
                     reply = execute_action(devices, fallback, user_text)
                 elif llm_text:
                     reply = llm_text
+                else:
+                    reply = llm_error_reply(last_llm_error.get("status"), last_llm_error.get("code"))
 
         if not reply:
-            reply, ok = call_llm(self.server.api_key, conversation, system_prompt)
+            reply, ok = call_llm(self.server.api_key, conversation, plain_prompt)
         print(f"[AI 답변] {reply}")
 
         if ok:
