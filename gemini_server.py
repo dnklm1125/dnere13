@@ -24,7 +24,7 @@ WEEKDAYS = ["월", "화", "수", "목", "금", "토", "일"]
 DEFAULT_LOCATION = "경기도 고양시 덕양구 삼송동"
 DEFAULT_LATITUDE = 37.6550
 DEFAULT_LONGITUDE = 126.8943
-WEATHER_TIMEOUT = 4
+WEATHER_TIMEOUT = 8
 WEATHER_CACHE_SECONDS = 600
 HEJHOME_TIMEOUT = 6
 MAX_CONTEXT_MESSAGES = 12
@@ -444,6 +444,21 @@ def format_weather(data, now=None):
     return "\n".join(lines)
 
 
+def _fetch_open_meteo(url, timeout=None):
+    """Open-Meteo GET 호출. 한 번 실패하면 한 번 더 시도한다."""
+    last_error = None
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout or WEATHER_TIMEOUT) as resp:
+                return json.loads(resp.read().decode("utf-8")), None
+        except Exception as e:  # 타임아웃 · 네트워크 · JSON 오류 모두 여기서 흡수
+            last_error = f"{type(e).__name__}: {e}"[:200]
+            if attempt == 0:
+                time.sleep(0.5)
+    return None, last_error
+
+
 def fetch_weather_summary(force=False):
     """Open-Meteo에서 삼송동 날씨를 받아 요약 문자열로 돌려준다. 실패하면 None."""
     now_ts = time.time()
@@ -451,17 +466,19 @@ def fetch_weather_summary(force=False):
     if not force and cached and now_ts - weather_cache.get("fetched_at", 0) < WEATHER_CACHE_SECONDS:
         return cached
 
-    try:
-        req = urllib.request.Request(
-            WEATHER_URL,
-            headers={"User-Agent": USER_AGENT},
-            method="GET",
+    data, error = _fetch_open_meteo(WEATHER_URL)
+    if error is not None:
+        print(f"[날씨 API 오류] {error}")
+        _record_llm_error(
+            "open-meteo-weather", None, code="weather_fetch_failed", message=error
         )
-        with urllib.request.urlopen(req, timeout=WEATHER_TIMEOUT) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        return None
+
+    try:
         summary = format_weather(data)
-    except Exception as e:  # 타임아웃 · 네트워크 · JSON 오류 모두 여기서 흡수
-        print(f"[날씨 API 오류] {e}")
+    except Exception as e:
+        print(f"[날씨 파싱 오류] {type(e).__name__}: {e}")
+        _record_llm_error("open-meteo-weather", None, code="weather_parse_failed", message=str(e)[:200])
         return None
 
     weather_cache["summary"] = summary
@@ -476,17 +493,17 @@ def fetch_air_quality_summary(force=False):
     if not force and cached and now_ts - air_cache.get("fetched_at", 0) < WEATHER_CACHE_SECONDS:
         return cached
 
+    data, error = _fetch_open_meteo(AIR_QUALITY_URL)
+    if error is not None:
+        print(f"[대기질 API 오류] {error}")
+        _record_llm_error("open-meteo-air", None, code="air_fetch_failed", message=error)
+        return None
+
     try:
-        req = urllib.request.Request(
-            AIR_QUALITY_URL,
-            headers={"User-Agent": USER_AGENT},
-            method="GET",
-        )
-        with urllib.request.urlopen(req, timeout=WEATHER_TIMEOUT) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
         summary = format_air_quality(data)
     except Exception as e:
-        print(f"[대기질 API 오류] {e}")
+        print(f"[대기질 파싱 오류] {type(e).__name__}: {e}")
+        _record_llm_error("open-meteo-air", None, code="air_parse_failed", message=str(e)[:200])
         return None
 
     if not summary:
@@ -1429,22 +1446,20 @@ def to_gemini_contents(conversation):
 # LLM 호출
 # ---------------------------------------------------------------------------
 
-# 마지막 LLM 오류 정보. /v1/debug/last-llm-error 로 확인한다 (진단용, 키·payload 는 담지 않는다).
+# 마지막 외부 호출 오류 정보 (provider 별). /v1/debug/last-llm-error 로 확인한다.
+# 진단용이라 키·payload·대화 내용은 담지 않는다.
 last_llm_error = {}
 
 
 def _record_llm_error(provider, status=None, code=None, err_type=None, message=None):
-    last_llm_error.clear()
-    last_llm_error.update(
-        {
-            "provider": provider,
-            "status": status,
-            "code": code,
-            "type": err_type,
-            "message": (message or "")[:300],
-            "at": kst_now().strftime("%Y-%m-%d %H:%M:%S"),
-        }
-    )
+    last_llm_error[provider] = {
+        "provider": provider,
+        "status": status,
+        "code": code,
+        "type": err_type,
+        "message": (message or "")[:300],
+        "at": kst_now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
 
 
 def _record_groq_http_error(error, stage):
@@ -1776,7 +1791,8 @@ class CustomAgentHandler(http.server.BaseHTTPRequestHandler):
                 elif llm_text:
                     reply = llm_text
                 else:
-                    reply = llm_error_reply(last_llm_error.get("status"), last_llm_error.get("code"))
+                    groq_error = last_llm_error.get("groq") or {}
+                    reply = llm_error_reply(groq_error.get("status"), groq_error.get("code"))
 
         if not reply:
             reply, ok = call_llm(self.server.api_key, conversation, plain_prompt)
