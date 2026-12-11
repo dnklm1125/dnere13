@@ -784,9 +784,14 @@ def build_device_block(devices, states=None, tool_mode=True):
         lines.append(
             "기기를 켜거나 끄라는 요청인데 어느 기기인지 분명하지 않으면, 기기 이름을 짧게 되물으세요."
         )
-    lines.append(
-        "IR 기기(TV·선풍기·에어컨)는 켜짐/꺼짐을 확인할 수 없으니 '켰다/껐다'라고 단정하지 말고 신호를 보냈다고만 답하세요."
-    )
+    if tool_mode:
+        lines.append(
+            "IR 기기(TV·선풍기·에어컨)는 켜짐/꺼짐을 확인할 수 없으니 '켰다/껐다'라고 단정하지 말고 신호를 보냈다고만 답하세요."
+        )
+    else:
+        lines.append(
+            "IR 기기(TV·선풍기·에어컨)는 켜짐/꺼짐을 확인할 수 없는 기기라는 점만 참고하세요."
+        )
     lines.append(
         "기기로 무엇을 할 수 있는지(TV 뭐 있어? 같은 질문) 물으면 위 목록의 동작을 기기 이름과 함께 짧게 알려주세요."
     )
