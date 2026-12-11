@@ -13,8 +13,10 @@ import urllib.request
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 PORT = int(os.environ.get("PORT", "8000"))
-SERVER_VERSION = "EvenG2Agent/1.4"
+SERVER_VERSION = "EvenG2Agent/1.5"
 USER_AGENT = SERVER_VERSION
+# MET Norway는 연락처가 담긴 User-Agent를 요구한다.
+MET_NO_USER_AGENT = f"{SERVER_VERSION} github.com/dnklm1125/dnere13"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 
@@ -37,6 +39,16 @@ GROQ_TIMEOUT = 30
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 RETRYABLE_GROQ_STATUSES = (400, 413, 422, 500, 502, 503)
 
+# 1순위: MET Norway Locationforecast 2.0 (API 키 없음, Render 공용 IP에서도 429가 없다)
+MET_NO_URL = (
+    "https://api.met.no/weatherapi/locationforecast/2.0/compact"
+    f"?lat={DEFAULT_LATITUDE:.4f}&lon={DEFAULT_LONGITUDE:.4f}"
+)
+MET_NO_TIMEOUT = 6
+# 2순위: wttr.in (키 없음, 강수확률 제공)
+WTTR_URL = f"https://wttr.in/{DEFAULT_LATITUDE:.4f},{DEFAULT_LONGITUDE:.4f}?format=j1"
+WTTR_TIMEOUT = 6
+# 3순위: Open-Meteo (Render 공용 IP에서 429가 잦아 마지막에만 시도)
 WEATHER_URL = (
     "https://api.open-meteo.com/v1/forecast"
     f"?latitude={DEFAULT_LATITUDE}&longitude={DEFAULT_LONGITUDE}"
@@ -269,7 +281,7 @@ def short_date(dt):
 
 
 # ---------------------------------------------------------------------------
-# 날씨 (Open-Meteo)
+# 날씨 (1순위 MET Norway → 2순위 wttr.in → 3순위 Open-Meteo)
 # ---------------------------------------------------------------------------
 
 
@@ -444,46 +456,455 @@ def format_weather(data, now=None):
     return "\n".join(lines)
 
 
-def _fetch_open_meteo(url, timeout=None):
-    """Open-Meteo GET 호출. 한 번 실패하면 한 번 더 시도한다."""
+def _fetch_json(url, timeout=None, attempts=1, user_agent=None):
+    """JSON GET 호출. attempts 만큼 시도하고 (데이터, 오류문자열)을 돌려준다."""
     last_error = None
-    for attempt in range(2):
+    for attempt in range(max(1, attempts)):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method="GET")
+            req = urllib.request.Request(
+                url, headers={"User-Agent": user_agent or USER_AGENT}, method="GET"
+            )
             with urllib.request.urlopen(req, timeout=timeout or WEATHER_TIMEOUT) as resp:
                 return json.loads(resp.read().decode("utf-8")), None
         except Exception as e:  # 타임아웃 · 네트워크 · JSON 오류 모두 여기서 흡수
             last_error = f"{type(e).__name__}: {e}"[:200]
-            if attempt == 0:
+            if attempt + 1 < max(1, attempts):
                 time.sleep(0.5)
     return None, last_error
 
 
+def _fetch_open_meteo(url, timeout=None, attempts=2):
+    """Open-Meteo GET 호출. 기본은 한 번 실패하면 한 번 더 시도한다."""
+    return _fetch_json(url, timeout=timeout, attempts=attempts)
+
+
+# ---------------------------------------------------------------------------
+# MET Norway (met.no) Locationforecast 2.0
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso_kst(text):
+    """'2026-12-11T13:00:00Z' 같은 시각을 KST datetime으로 바꾼다."""
+    try:
+        aware = datetime.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if aware.tzinfo is None:
+        aware = aware.replace(tzinfo=datetime.timezone.utc)
+    return aware.astimezone(KST)
+
+
+def describe_symbol(symbol_code):
+    """met.no symbol_code('lightrain', 'partlycloudy_night' 등)를 한국어로 바꾼다."""
+    code = str(symbol_code or "").strip().lower()
+    if not code:
+        return "알 수 없음"
+    base = code.split("_")[0]
+    simple = {
+        "clearsky": "맑음",
+        "fair": "대체로 맑음",
+        "partlycloudy": "구름 조금",
+        "cloudy": "흐림",
+        "fog": "안개",
+    }
+    if base in simple:
+        return simple[base]
+
+    kind = precip_kind(base)
+    if not kind:
+        return "알 수 없음"
+    if "showers" in base:
+        kind = {"비": "소나기", "눈": "소나기 눈", "진눈깨비": "진눈깨비 소나기"}[kind]
+    intensity = ""
+    if base.startswith("light"):
+        intensity = "약한 "
+    elif base.startswith("heavy"):
+        intensity = "강한 "
+    text = intensity + kind
+    if "thunder" in base:
+        text += "와 천둥번개"
+    return text
+
+
+def precip_kind(symbol_code):
+    """강수 종류만 뽑는다: '비' / '눈' / '진눈깨비' / ''(없음)."""
+    base = str(symbol_code or "").strip().lower().split("_")[0]
+    if "sleet" in base:
+        return "진눈깨비"
+    if "snow" in base:
+        return "눈"
+    if "rain" in base:
+        return "비"
+    return ""
+
+
+def _to_float(value):
+    try:
+        return round(float(value), 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_met_no_timeseries(data):
+    """met.no compact 응답의 timeseries를 KST 기준 항목 목록으로 평탄화한다.
+
+    항목: {time(KST datetime), temp(℃), symbol, precip(mm), step(1|6|0)}
+    step은 그 항목의 강수·기호가 덮는 시간 폭(1시간/6시간)이다.
+    """
+    properties = (data or {}).get("properties") or {}
+    series = properties.get("timeseries") or []
+    entries = []
+    for item in series:
+        if not isinstance(item, dict):
+            continue
+        when = _parse_iso_kst(item.get("time"))
+        if when is None:
+            continue
+        block = item.get("data") or {}
+        instant = (block.get("instant") or {}).get("details") or {}
+        next_1 = block.get("next_1_hours") or {}
+        next_6 = block.get("next_6_hours") or {}
+        chosen = next_1 or next_6 or {}
+        step = 1 if next_1 else (6 if next_6 else 0)
+        entries.append(
+            {
+                "time": when,
+                "temp": _to_float(instant.get("air_temperature")),
+                "symbol": (chosen.get("summary") or {}).get("symbol_code"),
+                "precip": _to_float((chosen.get("details") or {}).get("precipitation_amount")),
+                "step": step,
+            }
+        )
+    return entries
+
+
+def summarize_met_no_rain(day_entries):
+    """met.no 시간대별 항목에서 '15시~18시 비 (누적 0.6mm)' 구간을 만든다."""
+    marks = []
+    for entry in day_entries:
+        if entry.get("step") != 1:
+            continue  # 6시간 묶음은 시간 구간 계산이 어긋나 제외
+        kind = precip_kind(entry.get("symbol"))
+        amount = entry.get("precip") or 0.0
+        if kind or amount >= 0.1:
+            marks.append((entry["time"].hour, kind, amount))
+
+    if not marks:
+        return ""
+
+    groups = []
+    current = [marks[0]]
+    for item in marks[1:]:
+        if item[0] == current[-1][0] + 1:
+            current.append(item)
+        else:
+            groups.append(current)
+            current = [item]
+    groups.append(current)
+
+    parts = []
+    for group in groups:
+        start_hour = group[0][0]
+        end_hour = group[-1][0] + 1
+        kinds = {g[1] for g in group}
+        if "눈" in kinds:
+            label = "눈"
+        elif "진눈깨비" in kinds:
+            label = "진눈깨비"
+        elif "비" in kinds:
+            label = "비"
+        else:
+            label = "비나 눈 가능성"
+        total = sum(g[2] for g in group)
+        suffix = f" (누적 {total:.1f}mm)" if total >= 0.1 else ""
+        parts.append(f"{_hour_label(start_hour)}~{_hour_label(end_hour)} {label}{suffix}")
+    return ", ".join(parts)
+
+
+def _met_no_day_symbol(day_entries):
+    """그 날짜의 대표 날씨 기호: 정오에 가장 가까운 항목의 symbol_code."""
+    candidates = [e for e in day_entries if e.get("symbol")]
+    if not candidates:
+        return None
+
+    def distance(entry):
+        when = entry["time"]
+        return abs((when.hour * 60 + when.minute) - 12 * 60)
+
+    return min(candidates, key=distance)["symbol"]
+
+
+def format_met_no_weather(data, now=None):
+    """met.no 예보를 기존 get_weather_context() 포맷과 같은 모양의 문자열로 만든다."""
+    now = now or kst_now()
+    entries = parse_met_no_timeseries(data)
+    if not entries:
+        return None
+
+    lines = [
+        "출처: MET Norway(api.met.no) 예보",
+        f"기준 위치: {DEFAULT_LOCATION} (위도 {DEFAULT_LATITUDE:.4f}, 경도 {DEFAULT_LONGITUDE:.4f})",
+        f"조회 시각: {now.strftime('%Y-%m-%d %H:%M')} KST",
+    ]
+
+    current = entries[0]
+    if current.get("temp") is not None:
+        lines.append(f"현재: {current['temp']:.1f}도, {describe_symbol(current.get('symbol'))}")
+
+    dates = []
+    for entry in entries:
+        day = entry["time"].date()
+        if day not in dates:
+            dates.append(day)
+
+    labels = ["오늘", "내일", "모레"]
+    for i, day in enumerate(dates[:3]):
+        day_entries = [e for e in entries if e["time"].date() == day]
+        day_label = f"{labels[i]}({day.month:02d}/{day.day:02d} {WEEKDAYS[day.weekday()]})"
+        pieces = [day_label, describe_symbol(_met_no_day_symbol(day_entries))]
+
+        temps = [e["temp"] for e in day_entries if e.get("temp") is not None]
+        if temps:
+            # 오늘은 이미 지난 시간이 시계열에 없으므로 '지금부터' 범위임을 밝힌다.
+            prefix = "지금부터 " if i == 0 else ""
+            pieces.append(f"{prefix}최저 {min(temps):.1f}도/최고 {max(temps):.1f}도")
+
+        rain_info = summarize_met_no_rain(day_entries)
+        if rain_info:
+            pieces.append(rain_info)
+        else:
+            total = sum((e.get("precip") or 0.0) for e in day_entries)
+            pieces.append(f"강수 예보 누적 {total:.1f}mm" if total >= 0.1 else "비/눈 소식 없음")
+        lines.append(", ".join(pieces))
+
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# wttr.in (2순위 폴백)
+# ---------------------------------------------------------------------------
+
+
+def describe_wttr_text(text):
+    """wttr.in의 영어 날씨 설명을 한국어로 바꾼다."""
+    lowered = str(text or "").strip().lower()
+    if not lowered:
+        return "알 수 없음"
+    if "thunder" in lowered:
+        return "천둥번개"
+    if "snow" in lowered or "blizzard" in lowered:
+        return "눈"
+    if "sleet" in lowered or "freezing" in lowered or "ice" in lowered:
+        return "진눈깨비"
+    if "heavy rain" in lowered or "torrential" in lowered:
+        return "강한 비"
+    if "drizzle" in lowered or "light rain" in lowered or "patchy rain" in lowered:
+        return "약한 비"
+    if "rain" in lowered or "shower" in lowered:
+        return "비"
+    if "mist" in lowered or "fog" in lowered:
+        return "안개"
+    if "overcast" in lowered:
+        return "흐림"
+    if "partly" in lowered or "cloudy" in lowered:
+        return "구름 조금"
+    if "clear" in lowered or "sunny" in lowered:
+        return "맑음"
+    return "알 수 없음"
+
+
+def _wttr_hour(time_text):
+    """wttr.in의 '0'·'300'·'1500' 같은 시각 표기를 0~23시로 바꾼다."""
+    text = str(time_text or "").strip()
+    if not text.isdigit():
+        return None
+    value = int(text)
+    if value < 100:
+        return value
+    hour = value // 100
+    return hour if 0 <= hour <= 23 else None
+
+
+def _wttr_text_of(item):
+    desc = item.get("weatherDesc")
+    if isinstance(desc, list):
+        desc = desc[0] if desc else None
+    if isinstance(desc, dict):
+        return desc.get("value")
+    return desc
+
+
+def summarize_wttr_rain_hours(hourly, threshold=60):
+    """wttr.in 시간대별 강수확률이 높은 구간을 '15시~18시 비 (최대 70%)'로 묶는다."""
+    marks = []
+    for item in hourly or []:
+        if not isinstance(item, dict):
+            continue
+        hour = _wttr_hour(item.get("time"))
+        if hour is None:
+            continue
+        try:
+            chance = int(item.get("chanceofrain") or 0)
+        except (TypeError, ValueError):
+            chance = 0
+        if chance < threshold:
+            continue
+        kind = precip_kind(describe_wttr_text(_wttr_text_of(item)))
+        marks.append((hour, kind, chance))
+
+    if not marks:
+        return ""
+
+    groups = []
+    current = [marks[0]]
+    for item in marks[1:]:
+        if item[0] == current[-1][0] + 3:  # wttr.in은 3시간 간격
+            current.append(item)
+        else:
+            groups.append(current)
+            current = [item]
+    groups.append(current)
+
+    parts = []
+    for group in groups:
+        start_hour = group[0][0]
+        end_hour = group[-1][0] + 3
+        label = "눈" if any(g[1] == "눈" for g in group) else "비"
+        parts.append(f"{_hour_label(start_hour)}~{_hour_label(end_hour)} {label} (최대 {max(g[2] for g in group)}%)")
+    return ", ".join(parts)
+
+
+def format_wttr_weather(data, now=None):
+    """wttr.in j1 응답을 met.no와 같은 모양의 요약 문자열로 만든다."""
+    now = now or kst_now()
+    current_block = (data or {}).get("current_condition") or []
+    days = (data or {}).get("weather") or []
+    if not current_block and not days:
+        return None
+
+    lines = [
+        "출처: wttr.in 예보",
+        f"기준 위치: {DEFAULT_LOCATION} (위도 {DEFAULT_LATITUDE:.4f}, 경도 {DEFAULT_LONGITUDE:.4f})",
+        f"조회 시각: {now.strftime('%Y-%m-%d %H:%M')} KST",
+    ]
+
+    if current_block and isinstance(current_block[0], dict):
+        current = current_block[0]
+        temp = _to_float(current.get("temp_C"))
+        if temp is not None:
+            lines.append(f"현재: {temp:.1f}도, {describe_wttr_text(_wttr_text_of(current))}")
+
+    labels = ["오늘", "내일", "모레"]
+    for i, day in enumerate(days[:3]):
+        if not isinstance(day, dict):
+            continue
+        try:
+            parsed = datetime.date.fromisoformat(str(day.get("date")))
+            day_label = f"{labels[i]}({parsed.month:02d}/{parsed.day:02d} {WEEKDAYS[parsed.weekday()]})"
+        except (TypeError, ValueError):
+            day_label = f"{labels[i]}({day.get('date')})"
+
+        hourly = [h for h in (day.get("hourly") or []) if isinstance(h, dict)]
+        noon = [h for h in hourly if _wttr_hour(h.get("time")) == 12] or hourly
+        pieces = [day_label, describe_wttr_text(_wttr_text_of(noon[0]) if noon else None)]
+
+        low = _to_float(day.get("mintempC"))
+        high = _to_float(day.get("maxtempC"))
+        if low is not None and high is not None:
+            pieces.append(f"최저 {low:.1f}도/최고 {high:.1f}도")
+
+        chances = []
+        for item in hourly:
+            try:
+                chances.append(int(item.get("chanceofrain") or 0))
+            except (TypeError, ValueError):
+                continue
+        if chances:
+            pieces.append(f"강수확률 최대 {max(chances)}%")
+
+        rain_info = summarize_wttr_rain_hours(hourly)
+        if rain_info:
+            pieces.append(rain_info)
+        lines.append(", ".join(pieces))
+
+    return "\n".join(lines)
+
+
+def _weather_from_met_no():
+    data, error = _fetch_json(
+        MET_NO_URL, timeout=MET_NO_TIMEOUT, attempts=1, user_agent=MET_NO_USER_AGENT
+    )
+    if error is not None:
+        print(f"[met.no 날씨 오류] {error}")
+        _record_llm_error("met-no-weather", None, code="met_no_fetch_failed", message=error)
+        return None
+    try:
+        return format_met_no_weather(data)
+    except Exception as e:
+        print(f"[met.no 날씨 파싱 오류] {type(e).__name__}: {e}")
+        _record_llm_error("met-no-weather", None, code="met_no_parse_failed", message=str(e)[:200])
+        return None
+
+
+def _weather_from_wttr():
+    data, error = _fetch_json(WTTR_URL, timeout=WTTR_TIMEOUT, attempts=1)
+    if error is not None:
+        print(f"[wttr.in 날씨 오류] {error}")
+        _record_llm_error("wttr-weather", None, code="wttr_fetch_failed", message=error)
+        return None
+    try:
+        return format_wttr_weather(data)
+    except Exception as e:
+        print(f"[wttr.in 날씨 파싱 오류] {type(e).__name__}: {e}")
+        _record_llm_error("wttr-weather", None, code="wttr_parse_failed", message=str(e)[:200])
+        return None
+
+
+def _weather_from_open_meteo():
+    data, error = _fetch_open_meteo(WEATHER_URL, timeout=WEATHER_TIMEOUT, attempts=1)
+    if error is not None:
+        print(f"[Open-Meteo 날씨 오류] {error}")
+        _record_llm_error("open-meteo-weather", None, code="weather_fetch_failed", message=error)
+        return None
+    try:
+        return format_weather(data)
+    except Exception as e:
+        print(f"[Open-Meteo 날씨 파싱 오류] {type(e).__name__}: {e}")
+        _record_llm_error("open-meteo-weather", None, code="weather_parse_failed", message=str(e)[:200])
+        return None
+
+
 def fetch_weather_summary(force=False):
-    """Open-Meteo에서 삼송동 날씨를 받아 요약 문자열로 돌려준다. 실패하면 None."""
+    """삼송동 날씨를 met.no → wttr.in → Open-Meteo 순으로 받아 요약한다. 모두 실패하면 None."""
     now_ts = time.time()
     cached = weather_cache.get("summary")
     if not force and cached and now_ts - weather_cache.get("fetched_at", 0) < WEATHER_CACHE_SECONDS:
         return cached
 
-    data, error = _fetch_open_meteo(WEATHER_URL)
-    if error is not None:
-        print(f"[날씨 API 오류] {error}")
-        _record_llm_error(
-            "open-meteo-weather", None, code="weather_fetch_failed", message=error
-        )
-        return None
+    failures = []
+    for source, fetcher in (
+        ("met.no", _weather_from_met_no),
+        ("wttr.in", _weather_from_wttr),
+        ("open-meteo", _weather_from_open_meteo),
+    ):
+        summary = fetcher()
+        if summary:
+            weather_cache["summary"] = summary
+            weather_cache["fetched_at"] = now_ts
+            weather_cache["source"] = source
+            if source != "met.no":
+                print(f"[날씨] {source} 폴백 사용")
+            return summary
+        failures.append(source)
 
-    try:
-        summary = format_weather(data)
-    except Exception as e:
-        print(f"[날씨 파싱 오류] {type(e).__name__}: {e}")
-        _record_llm_error("open-meteo-weather", None, code="weather_parse_failed", message=str(e)[:200])
-        return None
-
-    weather_cache["summary"] = summary
-    weather_cache["fetched_at"] = now_ts
-    return summary
+    print(f"[날씨] 모든 예보 소스 실패: {', '.join(failures)}")
+    _record_llm_error(
+        "weather-forecast",
+        None,
+        code="weather_fetch_failed",
+        message=f"all sources failed: {', '.join(failures)}",
+    )
+    return None
 
 
 def fetch_air_quality_summary(force=False):
@@ -1340,7 +1761,7 @@ def build_system_prompt(
     if weather_requested and weather_summary:
         lines += [
             "",
-            "[실시간 날씨 데이터 - Open-Meteo]",
+            "[실시간 날씨 데이터]",
             weather_summary,
             (
                 "위 수치는 방금 받은 실제 예보입니다. 이 값을 근거로 답하고, "
