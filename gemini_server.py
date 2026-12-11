@@ -665,8 +665,8 @@ def format_met_no_weather(data, now=None):
 
         temps = [e["temp"] for e in day_entries if e.get("temp") is not None]
         if temps:
-            # 오늘은 이미 지난 시간이 시계열에 없으므로 '지금부터' 범위임을 밝힌다.
-            prefix = "지금부터 " if i == 0 else ""
+            # 오늘은 이미 지난 시간이 시계열에 없으므로 '남은 시간 기준'임을 밝힌다.
+            prefix = "남은 시간 기준 " if i == 0 else ""
             pieces.append(f"{prefix}최저 {min(temps):.1f}도/최고 {max(temps):.1f}도")
 
         rain_info = summarize_met_no_rain(day_entries)
@@ -1768,6 +1768,10 @@ def build_system_prompt(
                 "없는 수치는 지어내지 마세요."
             ),
             "'내일 비 와?'처럼 물으면 내일 강수 시간대와 기온부터 말하세요.",
+            (
+                "오늘 항목에 '남은 시간 기준'이라고 적혀 있으면, 오늘 하루 전체 최저·최고가 아니라 "
+                "지금 이후 남은 시간의 범위이므로 답할 때도 그 점을 짧게 밝히세요."
+            ),
         ]
     elif weather_requested:
         lines += [
